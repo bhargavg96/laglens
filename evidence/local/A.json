@@ -1,0 +1,28 @@
+{
+  "wall_s": 5.86948949994985,
+  "tokens": 352,
+  "tokens_per_s": 59.97114399864035,
+  "prompt_tokens": 5408,
+  "groups_per_s": 2.7259610908472887,
+  "A": {
+    "p50_ms": 1821.468084002845,
+    "p95_ms": 2014.6966250031255,
+    "accuracy": 1.0
+  },
+  "B": {
+    "p50_ms": 872.3457499872893,
+    "p95_ms": 957.6853339676745,
+    "accuracy": 1.0
+  },
+  "config": {
+    "model": "local",
+    "pairs": 8,
+    "order_seed": 11,
+    "fixed_order": false,
+    "group_size": 2,
+    "concurrency": 4,
+    "delay_a_ms": 750.0,
+    "delay_b_ms": 0.0,
+    "fleet_usd_hour": null
+  }
+}
