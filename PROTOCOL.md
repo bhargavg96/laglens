@@ -75,3 +75,50 @@ from 0 to 10 with six slots and B designated as slow. Hold the same seeds,
 paired jitter, fast duration of 1 and 150 accepted jobs. This is a clock
 calculation only. No new policy is trained for the sweep. The (1,1)
 cell differs from the equal-duration training control (7,7).
+
+## Pretrained model study
+
+Proposed on 14 December 2026 after the CPU study and before any Colab
+training. The three planned training cohorts are in [COLAB.md](COLAB.md).
+Pilot all four notebooks before selecting a common update count.
+Do not tune exposure on final scores. Compare GPU types only under a
+separate design that fixes training precision and hardware-related confounds.
+
+For each seed, compute skill z's final success when fast minus its final
+success when slow. Average over both z to obtain each schedule's delay
+penalty D. The primary contrast is the cutoff penalty minus the ordered
+penalty. The macro-average gives both skills equal weight. Use each
+seed as the independent unit and report every paired contrast, mean,
+range and a descriptive 95% percentile interval (10,000 resamples of
+whole paired seeds, bootstrap seed 17). Do not treat repeated tickets or
+both swap directions as independent training replicates.
+
+- **Exposure.** Under cutoff, require the slower task to supply under 40%
+  of jobs in both directions and randomized equal-delay mean A share of
+  45–55% in the ablation cohort. The simulator determines coverage. This
+  is a manipulation check only.
+- **Learning.** At each primary scale, require a mean loss of at least
+  ten percentage points per task when made slow under cutoff, and a mean
+  reduction in D of at least five points under ordering. Otherwise
+  narrow the claim to the surviving model or to exposure alone. A
+  fast-minus-slow difference does not imply forgetting. Check the
+  difference from the same model's initial predictions.
+- **Preservation.** Ordered runs must satisfy the lag cap of three and
+  45–55% task shares. Compare mean balanced success against synchronous
+  within the 360M ablations, with a five-point noninferiority margin in
+  each direction as a descriptive screen. Report the virtual time cost,
+  actual GPU memory and per-seed variation.
+- **Mechanism.** The four-slot cutoff isolates the effect of concurrency.
+  Replaying completion order without behavior ratios tests the value of
+  the correction. Two equal-delay controls identify systematic dispatch
+  precedence. The new 360M seeds are a replication cohort.
+- **Serving.** [The serving study](SERVING.md) measures real generation
+  at a fixed checkpoint. Replay durations at specified learner times and
+  report timing and token counts separately from the model training tests.
+  If all rewards tie, the trace can test timing but supplies no learning
+  evidence.
+
+The task tests two constrained actions and held-out ticket IDs. A
+free-form multi-tool agent and an accelerator cluster are distinct
+follow-ups. Do not use this benchmark to claim either setting has been
+validated.
