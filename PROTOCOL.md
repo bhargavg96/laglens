@@ -80,8 +80,9 @@ cell differs from the equal-duration training control (7,7).
 
 Proposed on 14 December 2026 after the CPU study and before any Colab
 training. The revised [five-notebook plan](LARGE.md) supersedes the
-[small-model proposal](COLAB.md). Pilot all five notebooks before
-selecting matched update counts within each adaptation method.
+[small-model proposal](COLAB.md). Pooled timings from the four QLoRA pilots select
+a common update count. The fifth pilot budgets both serving engines separately
+from the training comparison.
 Do not tune exposure on final scores. Compare GPU types only under a
 separate design that fixes training precision and hardware-related confounds.
 
@@ -98,7 +99,7 @@ both swap directions as independent training replicates.
   of jobs in both directions and randomized equal-delay mean A share of
   45–55% in each cohort. The simulator determines coverage. This
   is a manipulation check only.
-- **Learning.** At each primary QLoRA scale, require a mean loss of at least
+- **Learning.** At each of the four QLoRA scales, require a mean loss of at least
   ten percentage points per task when made slow under cutoff, and a mean
   reduction in D of at least five points under ordering. Otherwise
   narrow the claim to the surviving model or to exposure alone. A
@@ -112,11 +113,11 @@ both swap directions as independent training replicates.
 - **Mechanism.** The four-slot cutoff isolates the effect of concurrency.
   Replaying completion order without behavior ratios tests the value of
   the correction. Two equal-delay controls identify systematic dispatch
-  precedence. The 20B and 35B
-  head studies probe robustness under a different intervention. Report
-  each checkpoint separately. The time budget is not an experimental arm.
-- **Serving.** [The serving study](LARGE.md#serving) measures real generation
-  at a fixed checkpoint. Replay durations at specified learner times and
+  precedence. Use the same rank-eight attention adaptation and training
+  budget at all four sizes. Different model families and attention layer
+  counts still prevent a causal claim about size alone.
+- **Serving.** [The serving study](LARGE.md#serving) compares vLLM and SGLang
+  at the same fixed checkpoint. Replay durations at specified learner times and
   report timing and token counts separately from the model training tests.
   If all rewards tie, the trace can test timing but supplies no learning
   evidence.

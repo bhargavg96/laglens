@@ -165,4 +165,9 @@ def load_policy(snapshot_path, dtype):
     if (len(targets) != 16 or any(not isinstance(m, Linear4bit) or m.compute_dtype != dtype
                                   or m.weight.device.type != "cuda" for m in targets)):
         raise ValueError("Expected eight native Qwen3.5 query/value pairs in CUDA NF4")
-    return QwenPolicy(lm.eval().requires_grad_(False), tokenizer).eval()
+    policy = QwenPolicy(lm.eval().requires_grad_(False), tokenizer).eval()
+    # Includes the logical full-vocabulary head, before retaining two rows.
+    policy.source_parameters = sum(
+        torch.Size(p.quant_state.shape).numel() if getattr(p, "quant_state", None) is not None
+        else p.numel() for p in lm.parameters())
+    return policy

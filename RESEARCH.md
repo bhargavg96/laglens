@@ -83,3 +83,20 @@ The [primary protocol](PROTOCOL.md) requires the slower lane to supply under 40%
 - [AReaL, NeurIPS 2025, §4.1, Eq. 3](https://proceedings.neurips.cc/paper_files/paper/2025/file/33c00862bfa29ac72ecf630a41e19352-Paper-Conference.pdf) limits generation requests and prioritizes older trajectories. [StaleFlow, §§4.1–4.3](https://arxiv.org/html/2601.12784v2#S4), [accepted at SIGMOD 2027](https://github.com/psrl-project/psrl), tracks trajectory versions and reserves capacity for flexible scheduling. [Maco-RL, preprint, §3.2](https://arxiv.org/html/2611.34703v1#S3.SS2) combines per-task quotas with extra concurrency for slower environments.
 
 LagLens contributes a reproducible delay swap at fixed action length and an auditable scheduling example. Timing bias and bounded admission have established precedents.
+
+
+## Matched QLoRA follow-up
+
+The [version 4 plan](LARGE.md) replaces output-head adaptation at 20B and
+35B with [QLoRA](https://arxiv.org/abs/2305.14314) at all four model sizes.
+LagLens uses the same rank, scaling and target projection names. Frozen MoE
+experts still need an input derivative for policy gradients to reach earlier
+layers. For $y = Wx + b$ with frozen decoded expert $W$ and output gradient
+$g$, the upstream gradient is $W^{T}g$. The expert code reconstructs the
+selected matrices in tiles for that product. PyTorch differentiates through
+the router probabilities and activation functions.
+
+The within-checkpoint comparison remains the unit of interpretation. The
+external delay changes which rollout groups are admitted. The serving
+study separately tests whether a measured delay shifts admission under
+the specified virtual learner. No live server updates are part of this test.

@@ -21,8 +21,9 @@ def specification(args):
     if args.smoke:
         return {"repo": "synthetic", "revision": "offline"}
     if args.kind == "qlora":
+        from .moe_assets import MOE
         from .qlora import QLORA
-        return QLORA[args.model]
+        return {**QLORA, **MOE}[args.model]
     from .gguf import GGUF
     return GGUF[args.model]
 
@@ -37,6 +38,8 @@ def identity(args):
                 rank=args.rank, groups=args.groups, size=args.size, arms=scale.conditions(args.study),
                 cap=3, clip=.2, first_eval_ticket=192, eval_tickets=args.eval_tickets,
                 train_tickets=[0, 191], probe_logits=features.WIDTH if args.kind == "head" else None)
+    if getattr(args, "protocol", None):
+        plan["protocol"] = args.protocol
     path = args.out / "plan.json"
     prior = scale.read(path) if path.exists() else None
     if args.stage == "report" or args.cache_only:
@@ -54,6 +57,8 @@ def identity(args):
             if not torch.cuda.is_available():
                 raise ValueError("Select a GPU runtime for QLoRA")
             native = torch.cuda.get_device_capability()[0] >= 8 and torch.cuda.is_bf16_supported()
+            if args.model in ("20B", "35B") and not native:
+                raise ValueError("Use an L4 with native BF16 for 20B and 35B")
             dtype = "bf16" if native else "fp16"
         packages = ["torch", "numpy", "huggingface-hub"]
         packages += (["transformers", "bitsandbytes", "accelerate", "safetensors", "tokenizers"]
@@ -75,6 +80,24 @@ def identity(args):
     return key, runtime["dtype"]
 
 
+def verify_shards(root, spec):
+    """Check every byte of each shard and the pinned index before GPU allocation."""
+    for name, expected in spec["metadata"].items():
+        data = (root / name).read_bytes()
+        actual = (hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+                  if len(expected) == 40 else hashlib.sha256(data).hexdigest())
+        if actual != expected:
+            raise ValueError(f"Invalid pinned metadata {name}")
+    members = set(scale.read(root / "model.safetensors.index.json")["weight_map"].values())
+    if members != set(spec["weights"]):
+        raise ValueError("Index does not match the pinned shard list")
+    for n, (name, meta) in enumerate(spec["weights"].items(), 1):
+        print(f"Verifying shard {n}/{len(members)}", name, flush=True)
+        file = root / name
+        if file.stat().st_size != meta["bytes"] or scale.digest(file) != meta["sha256"]:
+            raise ValueError(f"Damaged checkpoint shard {name}")
+
+
 def download(args):
     from huggingface_hub import hf_hub_download, snapshot_download
     info = specification(args)
@@ -85,10 +108,10 @@ def download(args):
     else:
         result = Path(snapshot_download(info["repo"], revision=info["revision"],
                                         allow_patterns=info["files"], max_workers=2))
-        weights = list(result.glob("*.safetensors"))
-        if len(weights) != 1:
-            raise ValueError("Expected a single pinned safetensors file")
-        target = weights[0]
+        if "weights" in info:
+            verify_shards(result, info)
+            return result
+        target = result / "model.safetensors"
     print("Verifying", target.name, target.stat().st_size, "bytes", flush=True)
     if target.stat().st_size != info["bytes"] or scale.digest(target) != info["sha256"]:
         raise ValueError(f"Corrupt checkpoint {target.name}. Use a clean local cache.")
@@ -137,8 +160,13 @@ def qlora_factory(args, dtype):
         torch.manual_seed(42)
         policy = TinyPolicy()
     else:
-        from .qlora import load_policy
-        policy = load_policy(download(args), torch.bfloat16 if dtype == "bf16" else torch.float16)
+        precision = torch.bfloat16 if dtype == "bf16" else torch.float16
+        if args.model in ("20B", "35B"):
+            from .moe import load_policy
+            policy = load_policy(download(args), args.model, precision)
+        else:
+            from .qlora import load_policy
+            policy = load_policy(download(args), precision)
     model = adapt(policy, args.rank).eval()
     targets = [layer for layer in model.modules() if isinstance(layer, LoRALinear)]
     print("MODEL_READY", len(targets), "adapter projections",
@@ -155,8 +183,8 @@ def qlora_factory(args, dtype):
     return reset
 
 
-def study_report(args, key):
-    extras = []
+def study_report(args, key, attachments=()):
+    extras = list(attachments)
     if args.kind == "head":
         if scale.read(args.out / "cache.json")["key"] != key:
             raise ValueError("Incompatible feature manifest")
@@ -255,8 +283,8 @@ def main(argv=None):
     p.add_argument("--cache-only", action="store_true", help="Train from existing complete features")
     p.add_argument("--smoke", action="store_true", help="Offline synthetic checks only")
     args = p.parse_args(argv)
-    if args.kind == "qlora" and (args.model not in ("4B", "9B") or args.cache_only):
-        p.error("QLoRA requires a live 4B or 9B base")
+    if args.kind == "qlora" and args.cache_only:
+        p.error("QLoRA requires a live base")
     if (not 0 < args.minutes <= 180 or min(args.steps, args.checkpoint_every) < 1
             or len(set(args.seeds)) != len(args.seeds) or min(args.seeds) < 0):
         p.error("Use 0 < minutes <= 180, positive steps/interval, unique nonnegative seeds")

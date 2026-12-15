@@ -10,7 +10,7 @@ both what the learner saw and what it learned.
 
 [Mathematical formulation](RESEARCH.md) · [Study design](PROTOCOL.md) ·
 [Training notebook](https://colab.research.google.com/github/bhargavg96/laglens/blob/main/notebooks/01_Qwen_4B.ipynb) ·
-[Serving notebook](https://colab.research.google.com/github/bhargavg96/laglens/blob/main/notebooks/05_Serving.ipynb)
+[vLLM and SGLang](https://colab.research.google.com/github/bhargavg96/laglens/blob/main/notebooks/05_Serving.ipynb)
 
 ## Technical report · CPU pilot
 
@@ -135,53 +135,65 @@ storage. It does not measure a quantized kernel's speed.
 | --- | --- | --- |
 | Controlled training | Real gradients, seeded rollout timing and queue decisions | Commands above |
 | Concurrent training | Frozen actors in a bounded thread pool, actual overlap and injected tool waits | `python -m laglens.train --live --tick-ms 5 --out runs/live` |
-| Pretrained policies | QLoRA and frozen-model experiments with a virtual queue | [Colab guide](LARGE.md) |
+| Pretrained policies | Four QLoRA studies with a virtual queue | [Colab guide](LARGE.md) |
 | Local inference | Loopback HTTP server with a short batching window and KV caching | [CPU serving guide](LOCAL.md) |
-| vLLM inference | Frozen Qwen3-4B, two-turn parcel lookup and queue replay | [Serving guide](LARGE.md#serving) |
+| vLLM and SGLang | Frozen Qwen3-4B, two-turn parcel lookup and queue replay | [Serving guide](LARGE.md#serving) |
 
 ## Five Colab notebooks · 4B through 35B
 
-**Can a capable model keep a skill that the queue never lets it practice?**
-A stronger starting policy could perform well even when one task disappears
-from its updates. The test measures both exposure and performance before and
-after training. The clock is simulated in 01–04. Notebook 05 measures a real
-server and replays its timings through the queue.
+**Does an experienced agent keep a skill it rarely gets to practice?**
+We now test the same policy update at all four sizes. All four learners
+train attention adapters with QLoRA. The fifth notebook measures a
+separate, frozen Qwen3-4B server under vLLM and SGLang.
 
-| Open in Colab | What changes | Target device | Allocation |
-| --- | --- | --- | ---: |
-| [01 · Qwen3.5 4B](https://colab.research.google.com/github/bhargavg96/laglens/blob/main/notebooks/01_Qwen_4B.ipynb) | QLoRA, 14 conditions × 3 seeds × 48 updates | T4 or L4 | 3 h |
-| [02 · Qwen3.5 9B](https://colab.research.google.com/github/bhargavg96/laglens/blob/main/notebooks/02_Qwen_9B.ipynb) | Same QLoRA study | L4 preferred, T4 pilot | 3 h |
-| [03 · gpt-oss-20b](https://colab.research.google.com/github/bhargavg96/laglens/blob/main/notebooks/03_GPT_OSS_20B.ipynb) | Frozen MXFP4 model, train residual head, 14 × 5 × 240 | L4 preferred, T4 if memory permits | 3 h |
-| [04 · Qwen3.6 35B-A3B](https://colab.research.google.com/github/bhargavg96/laglens/blob/main/notebooks/04_Qwen_35B.ipynb) | Frozen UD-Q3_K_M model, same head study | L4 only | 3 h |
-| [05 · vLLM 4B](https://colab.research.google.com/github/bhargavg96/laglens/blob/main/notebooks/05_Serving.ipynb) | Frozen Qwen3-4B-Instruct-2507, 18 traces, 36,864 two-turn attempts | T4 or L4 | 3 h |
+| Open in Colab | What runs on one L4 | Weight download | Budget |
+| --- | --- | ---: | ---: |
+| [01 · Qwen3.5 4B](https://colab.research.google.com/github/bhargavg96/laglens/blob/main/notebooks/01_Qwen_4B.ipynb) | Text-only NF4, 8 attention layers | 3.12 GB | 3 h |
+| [02 · Qwen3.5 9B](https://colab.research.google.com/github/bhargavg96/laglens/blob/main/notebooks/02_Qwen_9B.ipynb) | Text-only NF4, 8 attention layers | 7.64 GB | 3 h |
+| [03 · gpt-oss-20b](https://colab.research.google.com/github/bhargavg96/laglens/blob/main/notebooks/03_GPT_OSS_20B.ipynb) | NF4 expert weights, 24 attention layers | 12.53 GB | 3 h |
+| [04 · Qwen3.6 35B-A3B](https://colab.research.google.com/github/bhargavg96/laglens/blob/main/notebooks/04_Qwen_35B.ipynb) | BF16 source converted to NF4, 10 attention layers | 71.90 GB | 3 h |
+| [05 · vLLM and SGLang](https://colab.research.google.com/github/bhargavg96/laglens/blob/main/notebooks/05_Serving.ipynb) | Two servers in sequence, 36 traces, 18,432 two-turn attempts | 8.04 GB | 3 h total |
 
-These are **planning ceilings**. Allow one additional hour across all five
-for restarts. [Pilot costs, model pins and analysis](LARGE.md) explain when
-to stop. Full-size model loading, T4/L4 timing and Drive durability still
-require live checks. Run all cells with `RUN_FULL=False` first. Compare
-`PILOT_READY` projections before setting `RUN_FULL=True`. Reuse the same
-run name after a pause. Keep each `MyDrive/LagLens/v3/<notebook>/<run>/evidence.zip`.
-The [earlier SmolLM2 studies](COLAB.md) remain optional inexpensive controls
-outside this budget.
+**Start with the pilots.** Choose an L4, run each notebook with
+`RUN_FULL=False` and authorize Drive. The same run name links 01–04.
+Each verifies adapter gradients and measures a four-step pilot. Once
+all four say `PILOT_READY`, set `RUN_FULL=True` and rerun each. They
+choose the same update count using timings alone. If the smallest
+plan exceeds the cap, they pause. Notebook 05 is independent.
+Use one writer per folder. Reconnect with the same settings to resume.
+
+The [detailed protocol](LARGE.md) budgets 15 hours with an hour in reserve
+for interruptions. Actual L4 capacity and throughput are unverified.
+The **35B pilot needs about 88 GiB of free local disk** for a fresh
+runtime. Download size differs from GPU memory use. A failed feasibility
+test stays a failed test. No model switches to head-only training.
+For the original T4 controls see [the small-model guide](COLAB.md).
 
 ### What receives the gradient?
 
-At 4B and 9B, a frozen 4-bit text backbone carries trainable low-rank
-updates in its full-attention query and value projections. At 20B and 35B
-the two-turn task lets us score every possible history once. Write $z(h)$
-for the two frozen action logits and $x(h)$ for 1,024 normalized vocabulary
-logits at history $h$. Two trainable matrices $U,V$ define the policy
+For each query or value projection, write $W_0$ for a frozen base matrix,
+$Q$ for double-quantized 4-bit NormalFloat storage, and $D$ for decoding
+those weights. The update is
 
 $$
-\pi_{U,V}(\cdot\mid h)=\operatorname{softmax}\left(z(h)+2VUx(h)\right).
+y=D(Q(W_0))x+2BAx,\qquad A\in\mathbb R^{8\times d_{in}},\quad B\in\mathbb R^{d_{out}\times8}.
 $$
 
-With $V=0$ at initialization, the first policy reproduces the frozen
-model's constrained distribution. Each rollout samples new actions and
-logs their current likelihoods. The head has 8,208 trainable parameters.
-This design tests whether the delay effect persists under two kinds of
-adaptation. Model family, precision and update budget also change, so a
-trend across rows cannot isolate the effect of parameter count.
+Only $A$ and $B$ receive optimizer updates. Each run starts from zero
+$B$. The expert matrices are frozen, yet backpropagation through their
+inputs still carries credit to attention layers earlier in the network.
+The [expert implementation](large/moe.py) decodes active experts in
+bounded chunks and repeats that work during the backward pass.
+
+Each model uses the same 14 schedules and controls, three paired seeds
+and two prompts with four attempts per job. Size, architecture, pretraining
+and adapter parameter count still differ. Report the delay penalty within
+each model before comparing effects across models.
+
+The [serving comparison](LARGE.md#serving) uses matched requests and a
+fixed checkpoint. The four training notebooks generate rollouts directly
+inside the policy process. Timing replay is a simulation. No live
+distributed training or online weight synchronization is claimed.
 
 ## Inside the distributed path
 

@@ -358,6 +358,13 @@ def execute(args, key, dtype, folder, params, deadline, pilot=False, *, prepared
         result["parameters"] = sum(
             math.prod(p.quant_state.shape) if getattr(p, "quant_state", None) is not None
             else p.numel() for p in model.parameters())
+        if hasattr(model, "source_parameters"):
+            result["source_parameters"] = model.source_parameters
+            result["parameters"] = model.source_parameters + result["trainable"]
+        if hasattr(model, "packed_expert_parameters"):
+            result["packed_expert_parameters"] = model.packed_expert_parameters
+        result["peak_reserved_bytes"] = (torch.cuda.max_memory_reserved()
+                                         if args.device == "cuda" else None)
     if pilot:
         overhead = prepared - started + perf_counter() - t
         result.update(seconds_by_operation=times, overhead_s=overhead,

@@ -16,6 +16,79 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / "notebooks" / "05_Serving.ipynb"
 FILES = ("__init__.py", "serve.py", "schedule.py")
 
+PROBE = r'''
+import json, sys, time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.request import Request, urlopen
+from .serve import dispatch_lanes, summarize
+
+
+def complete(base, model, prompt, seed):
+    request = Request(base + "/completions", headers={"Content-Type": "application/json"},
+                      data=json.dumps(dict(model=model, prompt=prompt, seed=seed, n=1, max_tokens=12,
+                                           temperature=0.0, stop=["\n"], stream=False)).encode())
+    with urlopen(request, timeout=120) as response:
+        data = json.load(response)
+    choice, = data["choices"]
+    counts = data["usage"]
+    prompt, generated = counts["prompt_tokens"], counts["completion_tokens"]
+    if (choice["index"] != 0 or choice["finish_reason"] not in ("length", "stop")
+            or not isinstance(choice["text"], str) or type(prompt) != int or prompt <= 0
+            or type(generated) != int or not 1 <= generated <= 12):
+        raise ValueError("Invalid response from completion server")
+    return dict(text=choice["text"], finish_reason=choice["finish_reason"],
+                prompt_tokens=prompt, tokens=generated)
+
+
+def matches(turn, expected):
+    return turn["finish_reason"] == "stop" and turn["text"].strip() == expected
+
+
+def sample(base, model, item, delay):
+    key, value = str(1000 + item), str(100 + (157 * item + 83) % 900)
+    prompt = ("Find the locker number for the given parcel. Copy the parcel ID "
+              "after LOOKUP and the returned number after ANSWER.\n"
+              "PARCEL 507\nLOOKUP 507\nRESULT 339\nANSWER 339\n"
+              "PARCEL 612\nLOOKUP 612\nRESULT 218\nANSWER 218\n"
+              f"PARCEL {key}\nLOOKUP")
+    call = complete(base, model, prompt, 2 * item)
+    ok = matches(call, key)
+    time.sleep(delay / 1000)
+    followup = f"{prompt} {call['text'].strip()}\nRESULT {value if ok else 'MISS'}\nANSWER"
+    answer = complete(base, model, followup, 2 * item + 1)
+    return dict(parcel=key, locker=value, call=call, answer=answer, reward=int(ok and matches(answer, value)))
+
+
+def run(base, config, path):
+    workers, size = config["concurrency"], config["group_size"]
+
+    def group(index, lane):
+        delay = config["delay_" + lane.lower() + "_ms"]
+        start = time.perf_counter()
+        futures = [pool.submit(sample, base, config["model"], index // 2 * size + i, delay)
+                   for i in range(size)]
+        attempts = [job.result() for job in futures]
+        turns = [attempt[key] for attempt in attempts for key in ("call", "answer")]
+        return dict(id=index, lane=lane, duration_ms=(time.perf_counter() - start) * 1000,
+                    delay_ms=delay, tokens=sum(t["tokens"] for t in turns),
+                    prompt_tokens=sum(t["prompt_tokens"] for t in turns),
+                    rewards=[a["reward"] for a in attempts], attempts=attempts)
+
+    lanes = dispatch_lanes(config["pairs"], config["order_seed"], config["fixed_order"])
+    start = time.perf_counter()
+    with ThreadPoolExecutor(size * workers) as pool, ThreadPoolExecutor(workers) as groups:
+        futures = [groups.submit(group, i, lane) for i, lane in enumerate(lanes)]
+        rows = [job.result() for job in futures]
+    summary = summarize(rows, time.perf_counter() - start, config["fleet_usd_hour"])
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return dict(summary, config=config)
+
+
+if __name__ == "__main__":
+    print(json.dumps(run(sys.argv[1], json.loads(sys.argv[2]), Path(sys.argv[3]))))
+'''
+
 CONFIG = r'''
 from pathlib import Path
 import os, re, sys, time
@@ -23,19 +96,29 @@ import os, re, sys, time
 RUN_NAME = "qwen3-4b-01"  # @param {type:"string"}
 RUN_FULL = False  # @param {type:"boolean"}
 REPORT_ONLY = False  # @param {type:"boolean"}
-BUDGET_MINUTES = 180  # Cumulative, including setup, with time reserved for shutdown.
-DTYPE = "half"  # @param ["half", "bfloat16"]
-PAIRS, PILOT_PAIRS, GROUP_SIZE = 256, 12, 4
+BUDGET_MINUTES = 180  # One shared active-time allowance for both serving stacks.
+PAIRS, PILOT_PAIRS, GROUP_SIZE = 64, 12, 4
 CONCURRENCY = [2, 6, 12]
 ORDER_SEEDS = [11, 29]
 DELAY_MS, STEP_MS, CAP = 250, 100, 3
 FLEET_USD_HOUR = None  # Optional hourly price for the whole serving allocation.
-ROOT = Path("/content/drive/MyDrive/LagLens/v3/05_Serving")
-LOCAL = Path("/content/laglens-serving-v3")
-VERSION = "3.0"
+ROOT = Path("/content/drive/MyDrive/LagLens/v4/05_Serving")
+LOCAL = Path("/content/laglens-serving-v4")
+VERSION = "4.0"
 MODEL = "Qwen/Qwen3-4B-Instruct-2507"
 REV = "cdbee75f17c01a7cc42f958dc650907174af0554"
-VLLM = "0.32.0"
+ENGINES = ["vllm", "sglang"]
+# The CUDA 12.9 index lacks SGLang's torchao 0.9.0 and torchcodec 0.8.0.
+# Use the exact CPython-compatible Linux wheels from PyPI for those two only.
+EXTRA_WHEELS = {"vllm": [], "sglang": [
+    "https://files.pythonhosted.org/packages/7d/fe/a24225d30775192a4c5d9cea3ecb95e6adc69d0a8b5ed98eb8e58d362344/torchao-0.9.0-cp39-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.manylinux_2_28_x86_64.whl#sha256=bc708910301a9f98344d43f3fe2aa6d5e1fab706d772b6df47ff05087d664145",
+    "https://files.pythonhosted.org/packages/f6/fd/eec92c82545038a90ffd24e3626bb3a85f7d51577b04819c1c753d380a9b/torchcodec-0.8.0-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=2ec2e874dfb6fbf9bbeb792bea56317529636e78db175f56aad1e4efd6e12502",
+]}
+PINS = {
+    "vllm": ["vllm==0.32.0", "torch==2.13.0", "transformers==5.16.1", "huggingface-hub==1.31.0"],
+    "sglang": ["sglang==0.5.9", "sgl-kernel==0.3.21", "torch==2.9.1", "torchvision==0.24.1",
+               "transformers==4.57.1", "huggingface-hub==0.36.0"],
+}
 
 started = time.monotonic()
 print("LagLens 05 · Qwen3-4B Serving", VERSION, "| Kernel Python", sys.version.split()[0])
@@ -79,7 +162,7 @@ data = zlib.decompress(base64.b64decode(payload, validate=True))
 if digest(data) != source_hash:
     raise ValueError("Source bundle damaged. Restore the original notebook.")
 files = json.loads(data)
-if set(files) != {"__init__.py", "schedule.py", "serve.py"}:
+if set(files) != {"__init__.py", "schedule.py", "serve.py", "benchmark.py"}:
     raise ValueError("Unexpected embedded files")
 print("Source SHA-256", source_hash)
 # A fresh import namespace prevents mixing modules from older uploads.
@@ -94,8 +177,8 @@ for name, text in files.items():
 print("Verified source", package)
 sys.path.insert(0, str(workspace))
 try:
-    serve, schedule = [importlib.import_module(package.name + "." + name)
-                       for name in ("serve", "schedule")]
+    serve, schedule, benchmark = [importlib.import_module(package.name + "." + name)
+                       for name in ("serve", "schedule", "benchmark")]
 finally:
     sys.path.pop(0)
 '''
@@ -126,13 +209,23 @@ if min(PAIRS, PILOT_PAIRS, *CONCURRENCY, GROUP_SIZE, STEP_MS, DELAY_MS) <= 0 or 
 if len(set(ORDER_SEEDS)) != 2 or len(ORDER_SEEDS) != 2 or len(set(CONCURRENCY)) != len(CONCURRENCY):
     raise ValueError("Specify two distinct dispatch seeds and unique concurrency levels.")
 delays = {"equal": (0, 0), "slow-A": (DELAY_MS, 0), "slow-B": (0, DELAY_MS)}
-if DTYPE not in ("half", "bfloat16") or not 0 < BUDGET_MINUTES <= 180:
-    raise ValueError("Use half or bfloat16 and a budget of at most 180 minutes.")
-flags = ["--dtype", DTYPE, "--max-model-len", "512", "--generation-config", "vllm",
-         "--max-num-seqs", "16", "--max-num-batched-tokens", "1024",
-         "--kv-cache-memory-bytes", str(1536 * 2**20), "--load-format", "safetensors",
-         "--safetensors-load-strategy", "lazy",
-         "--enforce-eager", "--attention-backend", "TRITON_ATTN", "--no-enable-prefix-caching"]
+if not 0 < BUDGET_MINUTES <= 180:
+    raise ValueError("Use a budget of at most 180 minutes.")
+if FLEET_USD_HOUR is not None and not 0 <= FLEET_USD_HOUR < math.inf:
+    raise ValueError("Expected an optional finite nonnegative hourly price.")
+common = ["--dtype", "half", "--load-format", "safetensors", "--served-model-name", MODEL]
+flags = {
+    "vllm": common + ["--max-model-len", "512", "--generation-config", "vllm", "--seed", "11",
+                      "--gpu-memory-utilization", "0.64", "--max-num-seqs", "16",
+                      "--max-num-batched-tokens", "1024",
+                      "--kv-cache-memory-bytes", str(10240 * 147456), "--safetensors-load-strategy", "lazy",
+                      "--enforce-eager", "--attention-backend", "TRITON_ATTN", "--no-enable-prefix-caching"],
+    "sglang": common + ["--context-length", "512", "--sampling-defaults", "openai", "--random-seed", "11",
+                        "--mem-fraction-static", "0.64", "--max-running-requests", "16",
+                        "--max-total-tokens", "10240",
+                        "--chunked-prefill-size", "1024", "--disable-radix-cache", "--disable-cuda-graph",
+                        "--attention-backend", "triton", "--sampling-backend", "pytorch"],
+}
 # Reverse the entire first block to balance early and late positions.
 grid = [(workers, label) for workers in CONCURRENCY for label in delays]
 protocol = {}
@@ -144,16 +237,20 @@ for block, seed in enumerate(ORDER_SEEDS, 1):
                               order_seed=seed, fixed_order=False, fleet_usd_hour=FLEET_USD_HOUR,
                               delay_a_ms=a, delay_b_ms=b)
 cases = list(protocol)
+passes = [(engine, block) for block in (1, 2)
+          for engine in (ENGINES if block == 1 else ENGINES[::-1])]
 plan = dict(notebook=VERSION, source=source_hash, source_files=file_hashes, revision=REV,
-            backend="offline-mock" if smoke else "vllm-" + VLLM, launch=flags,
-            cases=protocol, order=cases, pilot_pairs=PILOT_PAIRS, replay=dict(step_ms=STEP_MS, cap=CAP))
+            mode="offline-mock" if smoke else "live", launch=flags, pins=PINS, pypi_wheels=EXTRA_WHEELS, temperature=0,
+            passes=[list(p) for p in passes], cases=protocol, order=cases, pilot_pairs=PILOT_PAIRS,
+            replay=dict(step_ms=STEP_MS, cap=CAP))
 run_id = digest(encode(plan))
-if not (out / "plan.json").exists() and any(out.glob("*.done.json")):
+if not (out / "plan.json").is_file() and any(out.glob("*/*.done.json")):
     raise ValueError("Missing plan for a committed run. Restore the run before continuing.")
 pin("plan.json", plan)
 print("Plan SHA-256", run_id)
-print(len(cases), "units ×", PAIRS, "pairs × 2 lanes ×", GROUP_SIZE, "samples =",
-      len(cases) * PAIRS * 2 * GROUP_SIZE, "measured rollouts")
+total = len(cases) * len(ENGINES)
+print(total, "units ×", PAIRS, "pairs × 2 lanes ×", GROUP_SIZE, "attempts =",
+      total * PAIRS * 2 * GROUP_SIZE, "measured rollouts")
 print("Checkpoint", MODEL, REV)
 print("Local free GiB", round(shutil.disk_usage(LOCAL).free / 2**30, 2),
       "| Drive mount reports", round(shutil.disk_usage(out).free / 2**30, 2), "GiB free")
@@ -165,47 +262,64 @@ def validate(trace_path, summary, config):
     if [j.lane for j in jobs] != order or summary["config"] != config:
         raise ValueError("Order, pair count or settings mismatch")
     for row in rows:
-        if (row["parcel"] != str(1000 + row["id"] // 2)
-                or row["tokens"] > 2 * 12 * GROUP_SIZE
-                or row["delay_ms"] != config["delay_" + row["lane"].lower() + "_ms"]
-                or len(row["rewards"]) != GROUP_SIZE or len(row["turns"]) != 2
-                or any(len(turn) != GROUP_SIZE for turn in row["turns"])
-                or any(r not in (0, 1) for r in row["rewards"])
-                or row["tokens"] <= 0 or row["prompt_tokens"] <= 0):
+        attempts = row["attempts"]
+        turns = [a[k] for a in attempts for k in ("call", "answer")]
+        if (row["delay_ms"] != config["delay_" + row["lane"].lower() + "_ms"]
+                or len(attempts) != GROUP_SIZE or row["rewards"] != [a["reward"] for a in attempts]
+                or any(t["finish_reason"] not in ("stop", "length") or not 1 <= t["tokens"] <= 12
+                       or t["prompt_tokens"] <= 0 for t in turns)
+                or any(row[k] != sum(t[k] for t in turns) for k in ("tokens", "prompt_tokens"))):
             raise ValueError(f"Invalid group {row['id']}")
+        for i, a in enumerate(attempts):
+            item = row["id"] // 2 * GROUP_SIZE + i
+            key, value = str(1000 + item), str(100 + (157 * item + 83) % 900)
+            reward = int(benchmark.matches(a["call"], key) and benchmark.matches(a["answer"], value))
+            if (a["parcel"], a["locker"], a["reward"]) != (key, value, reward):
+                raise ValueError("Mismatched lookup or reward")
     wall = summary["wall_s"]
     if not math.isfinite(wall) or wall <= 0 or summary != dict(
             serve.summarize(rows, wall, FLEET_USD_HOUR), config=config):
         raise ValueError("Summary does not match the trace")
     return jobs
 
-def checked(name):
-    marker = out / (name + ".done.json")
+def checked(engine, name):
+    folder = out / engine
+    marker = folder / (name + ".done.json")
     if not marker.exists():
         return None
     record = json.loads(marker.read_bytes())
-    trace, summary = out / (name + ".jsonl"), out / (name + ".summary.json")
-    if record != dict(run_id=run_id, trace=digest(trace.read_bytes()), summary=digest(summary.read_bytes())):
-        raise ValueError(f"Damaged or incompatible {name} checkpoint. Restore it or choose a new run.")
+    trace, summary = folder / (name + ".jsonl"), folder / (name + ".summary.json")
+    if record != dict(run_id=run_id, engine=engine, name=name,
+                      trace=digest(trace.read_bytes()), summary=digest(summary.read_bytes())):
+        raise ValueError(f"Damaged or incompatible {engine}/{name} checkpoint. Restore it or choose a new run.")
     return validate(trace, json.loads(summary.read_bytes()), protocol[name])
 
-pending = [name for name in cases if checked(name) is None]
-pilot_path = out / "pilot.json"
-pilot = json.loads(pilot_path.read_bytes()) if pilot_path.exists() else None
 pilot_configs = {name[3:]: dict(protocol[name], pairs=PILOT_PAIRS) for name in cases[:len(grid)]}
-if pilot is not None:
-    if (pilot["run_id"] != run_id or set(pilot["samples"]) != set(pilot_configs)
-            or any(stats["config"] != pilot_configs[k] or not 0 < stats["wall_s"] < math.inf
-                   for k, stats in pilot["samples"].items())):
-        raise ValueError("Invalid pilot. Restore the original pilot or use a new RUN_NAME.")
-if len(pending) < len(cases) and pilot is None:
-    raise FileNotFoundError("Original pilot is missing for measured traces.")
-if pilot is not None and not (out / "environment.json").is_file():
-    raise FileNotFoundError("Original measurement environment record missing.")
-print("Validated", len(cases) - len(pending), "/", len(cases), "| pending", pending)
-if REPORT_ONLY and pending:
+pilots, pending, needed = {}, {}, []
+for engine in ENGINES:
+    folder = out / engine
+    folder.mkdir(exist_ok=True)
+    pending[engine] = [name for name in cases if checked(engine, name) is None]
+    path = folder / "pilot.json"
+    if path.exists():
+        record = json.loads(path.read_bytes())
+        if (record["run_id"] != run_id or record["engine"] != engine
+                or set(record["samples"]) != set(pilot_configs) or not 0 < record["startup_s"] < math.inf
+                or not 0 <= record["setup_s"] < math.inf
+                or any(stats["config"] != pilot_configs[k] or not 0 < stats["wall_s"] < math.inf
+                       for k, stats in record["samples"].items())):
+            raise ValueError("Invalid pilot. Restore the original pilot or use a new RUN_NAME.")
+        if not (folder / "environment.json").is_file() or not (out / "hardware.json").is_file():
+            raise FileNotFoundError("Original hardware or environment record missing.")
+        pilots[engine] = record
+    elif len(pending[engine]) < len(cases):
+        raise FileNotFoundError("Original pilot missing for measured traces.")
+    print(engine, "validated", len(cases) - len(pending[engine]), "/", len(cases), "| pending", pending[engine])
+    if pending[engine] and (engine not in pilots or RUN_FULL):
+        needed.append(engine)
+if REPORT_ONLY and any(pending.values()):
     raise RuntimeError("Incomplete run. Resume on GPU with REPORT_ONLY disabled.")
-need_server = bool(pending) and (pilot is None or RUN_FULL)
+need_server = bool(needed)
 '''
 
 GPU = r'''
@@ -213,8 +327,8 @@ import platform, subprocess, textwrap
 
 env = dict(os.environ, HF_HUB_DISABLE_IMPLICIT_TOKEN="1", HF_HOME=str(LOCAL / "hub"),
            VLLM_NO_USAGE_STATS="1", DO_NOT_TRACK="1", PYTHONUNBUFFERED="1",
-           TOKENIZERS_PARALLELISM="false", NO_PROXY="127.0.0.1,localhost")
-for key in ("PYTHONPATH", "VIRTUAL_ENV", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+           PYTHONNOUSERSITE="1", TOKENIZERS_PARALLELISM="false", NO_PROXY="127.0.0.1,localhost")
+for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
     env.pop(key, None)
 
 class BudgetPause(Exception):
@@ -224,7 +338,7 @@ budget_path = out / "budget.json"
 ledger = json.loads(budget_path.read_bytes()) if budget_path.exists() else dict(run_id=run_id, used_s=0)
 if ledger["run_id"] != run_id or not 0 <= ledger["used_s"] < math.inf:
     raise ValueError("Time ledger mismatch. Restore the original record.")
-if pilot is not None and not budget_path.exists():
+if pilots and not budget_path.exists():
     raise ValueError("Time ledger is missing. Restore it before resuming.")
 previous = ledger["used_s"]
 
@@ -264,52 +378,58 @@ if need_server and available() < 10:
     raise BudgetPause("GPU allowance exhausted. Saved traces are retained.")
 if need_server and not smoke:
     if not shutil.which("nvidia-smi"):
-        raise RuntimeError("Choose a T4 or L4 GPU runtime and run all cells.")
+        raise RuntimeError("Choose an L4 GPU runtime and run all cells.")
     device = command("nvidia-smi", "--format=csv,noheader,nounits",
                      "--query-gpu=name,driver_version,compute_cap,memory.total,memory.free",
-                     capture=True, timeout=15).splitlines()[0]
-    gpu, driver, capability, total, free = [s.strip() for s in device.split(",")]
+                     capture=True, timeout=15)
+    if "\n" in device:
+        raise RuntimeError("Use one L4 for both servers.")
+    gpu, driver, capability, total_mib, free = [s.strip() for s in device.split(",")]
     ram = int(Path("/proc/meminfo").read_text().split("MemAvailable:")[1].split()[0]) / 2**20
     print("GPU, driver, capability, total and free MiB", device, "| available RAM GiB", round(ram, 2))
-    if DTYPE == "bfloat16" and float(capability) < 8.0:
-        raise RuntimeError("T4 requires half. Select half and use a fresh run name, or resume BF16 on L4.")
-    if float(capability) < 7.5 or int(free) < 12800 or ram < 5:
-        raise RuntimeError("Use a clean T4/L4 runtime with 12.5 GiB free GPU and 5 GiB available host RAM.")
-    print("Serving precision", DTYPE, "| 7.49 GiB weights + 1.5 GiB KV pool, plus runtime overhead")
-    venv = LOCAL / ("vllm-" + VLLM + "-cu129")
-    python, server = venv / "bin/python", venv / "bin/vllm"
+    if not re.search(r"\bL4\b", gpu) or capability != "8.9" or int(free) < 15360 or ram < 6:
+        raise RuntimeError("Use a clean L4 runtime with 15 GiB free GPU and 6 GiB available host RAM.")
+    pin("hardware.json", dict(gpu=gpu, driver=driver, capability=capability, memory_mib=total_mib))
+    print("FP16 | 7.49 GiB weights + 1.41 GiB KV target, plus runtime overhead")
     uv = LOCAL / "bootstrap/bin/uv"
     model_dir = LOCAL / "models" / REV
-    needed = 2 + (0 if server.is_file() else 16)
+    venvs = {e: LOCAL / (PINS[e][0].replace("==", "-") + "-cu129") for e in needed}
+    space = 2 + 16 * sum(not (v / "bin/python").is_file() for v in venvs.values())
     if not all((model_dir / f"model-{i:05d}-of-00003.safetensors").exists() for i in range(1, 4)):
-        needed += 10
-    if shutil.disk_usage(LOCAL).free < needed * 2**30:
-        raise RuntimeError(f"Allow about {needed} GiB of free local disk for this setup.")
+        space += 10
+    if shutil.disk_usage(LOCAL).free < space * 2**30:
+        raise RuntimeError(f"Allow about {space} GiB of free local disk for this setup.")
     if not uv.exists():
         command(sys.executable, "-m", "pip", "install", "--target", LOCAL / "bootstrap",
                 "--no-deps", "uv==0.11.0")
-    if not python.is_file():
-        command(uv, "venv", "--python", "3.12", "--managed-python", venv)
-    print("Installing isolated CUDA 12.9 wheels. The first setup can take several minutes.", flush=True)
-    command(uv, "pip", "install", "--python", python, "--torch-backend=cu129",
-            "vllm==" + VLLM, "transformers==5.16.1", "huggingface-hub==1.31.0")
-    env["PATH"] = str(venv / "bin") + os.pathsep + env["PATH"]
-    versions = json.loads(command(python, "-c", """
-import sys, json, numpy, torch, transformers, vllm, huggingface_hub
+    servers = {}
+    for engine, venv in venvs.items():
+        python = venv / "bin/python"
+        if not python.is_file():
+            command(uv, "venv", "--python", "3.12", "--managed-python", venv)
+        print("Installing isolated CUDA 12.9 wheels for", engine, flush=True)
+        command(uv, "pip", "install", "--python", python, "--torch-backend=cu129",
+                *PINS[engine], *EXTRA_WHEELS[engine])
+        command(uv, "pip", "check", "--python", python)
+        versions = json.loads(command(python, "-c", """
+import sys, json, torch, transformers, numpy
+from importlib.metadata import version
 if not torch.cuda.is_available() or torch.version.cuda != "12.9":
     raise RuntimeError("CUDA 12.9 runtime unavailable. Check the host GPU driver.")
-if sys.argv[1] == "bfloat16" and not torch.cuda.is_bf16_supported():
-    raise RuntimeError("Native BF16 unavailable. Use half on T4.")
-torch.ones(1, device="cuda", dtype=getattr(torch, sys.argv[1])).add_(1)
+torch.ones(1, device="cuda", dtype=torch.half).add_(1)
 torch.cuda.synchronize()
-print(json.dumps(dict(torch=str(torch.__version__), cuda=torch.version.cuda,
-    numpy=numpy.__version__, vllm=vllm.__version__, transformers=transformers.__version__,
-    hub=huggingface_hub.__version__, python=sys.version.split()[0])))
-""", DTYPE, capture=True).splitlines()[-1])
-    if versions["vllm"] != VLLM:
-        raise RuntimeError("Wrong vLLM build")
-    print("Child environment", versions)
-    pin("environment.json", dict(gpu=gpu, driver=driver, capability=capability, versions=versions))
+versions = dict(cuda=torch.version.cuda, numpy=numpy.__version__, python=sys.version.split()[0])
+for pin in sys.argv[1:]:
+    name, expected = pin.split("==")
+    versions[name] = version(name)
+    if versions[name].split("+")[0] != expected:
+        raise RuntimeError("Unexpected installed version for " + name)
+print(json.dumps(versions))
+""", *PINS[engine], capture=True).splitlines()[-1])
+        print(engine, "child environment", versions)
+        pin(engine + "/environment.json", versions)
+        servers[engine] = ([str(venv / "bin/vllm"), "serve", str(model_dir)] if engine == "vllm"
+                           else [str(python), "-m", "sglang.launch_server", "--model-path", str(model_dir)])
     print("Checking pinned Qwen files in", model_dir, flush=True)
     command(python, "-c", """
 from pathlib import Path
@@ -350,16 +470,18 @@ for name, (size, expected) in large.items():
 import json
 config = json.loads((dest / "config.json").read_bytes())
 kv = 2 * 2 * config["num_hidden_layers"] * config["num_key_value_heads"] * config["head_dim"]
-if kv != 147456 or config["max_position_embeddings"] < 512 or kv * 16 * 512 > 1536 * 2**20:
+if kv != 147456 or config["max_position_embeddings"] < 512 or kv * 16 * 512 > 10240 * 147456:
     raise RuntimeError("Incompatible context or KV sizing")
 print("KV bytes per occupied token", kv)
 """, MODEL, REV, model_dir)
     env.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
 elif need_server:
-    pin("environment.json", dict(backend="offline-mock", python=platform.python_version()))
+    pin("hardware.json", dict(backend="offline-mock"))
+    for engine in needed:
+        pin(engine + "/environment.json", dict(backend=engine, python=platform.python_version()))
 else:
     print("Reuse saved results. No GPU setup, installation or download.")
-print("INPUTS_READY", json.loads((out / "environment.json").read_bytes()))
+print("INPUTS_READY", json.loads((out / "hardware.json").read_bytes()))
 '''
 
 RUN = r'''
@@ -370,29 +492,31 @@ from urllib.request import urlopen
 def fixture(request, timeout):
     # Exact OpenAI-style response shape for the offline notebook test only.
     body = json.loads(request.data)
-    pair = body["seed"] // 2
-    value = 1000 + pair if body["seed"] % 2 == 0 else 100 + (157 * pair + 83) % 900
-    choices = [dict(index=i, text=str(value), finish_reason="stop") for i in range(GROUP_SIZE)]
-    return io.BytesIO(encode(dict(choices=choices, usage=dict(prompt_tokens=80, completion_tokens=12))))
+    assert body["n"] == 1 and body["temperature"] == 0 and body["max_tokens"] == 12
+    item = body["seed"] // 2
+    value = 1000 + item if body["seed"] % 2 == 0 else 100 + (157 * item + 83) % 900
+    assert f"PARCEL {1000 + item}\nLOOKUP" in body["prompt"]
+    choices = [dict(index=0, text=str(value), finish_reason="stop")]
+    return io.BytesIO(encode(dict(choices=choices, usage=dict(prompt_tokens=80, completion_tokens=3))))
 
 @contextlib.contextmanager
-def loopback():
+def loopback(engine):
     if smoke:
-        with patch.object(serve, "urlopen", fixture):
-            print("SERVER_READY • offline mock, no network")
+        with patch.object(benchmark, "urlopen", fixture):
+            print("SERVER_READY • offline mock", engine)
             yield "http://127.0.0.1:8000/v1"
         return
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     base = f"http://127.0.0.1:{port}"
-    log = workspace / "server.log"
-    args = [str(server), "serve", str(model_dir), "--host", "127.0.0.1", "--port", str(port),
-            "--served-model-name", MODEL, *flags]
+    log = workspace / (engine + ".log")
+    args = servers[engine] + ["--host", "127.0.0.1", "--port", str(port), *flags[engine]]
+    child_env = dict(env, PATH=str(venvs[engine] / "bin") + os.pathsep + env["PATH"])
     startup_end = time.monotonic() + timeout_for(600)
     print("Starting local server. Log", log, flush=True)
     with log.open("w") as f:
-        proc = subprocess.Popen(args, env=env, stdout=f, stderr=subprocess.STDOUT,
+        proc = subprocess.Popen(args, env=child_env, stdout=f, stderr=subprocess.STDOUT,
                                 start_new_session=True)
     try:
         for attempt in range(180):
@@ -409,11 +533,11 @@ def loopback():
             except OSError:
                 pass
             if attempt % 10 == 0:
-                print("Waiting for vLLM", attempt + 1, "/", 180, flush=True)
+                print("Waiting for", engine, attempt + 1, "/", 180, flush=True)
             time.sleep(3)
         else:
             raise TimeoutError("Server readiness timeout. Use a fresh GPU session and inspect the log.")
-        print("SERVER_READY", MODEL, "on loopback")
+        print("SERVER_READY", engine, MODEL, "on loopback")
         yield base + "/v1"
     except BudgetPause:
         raise
@@ -429,27 +553,28 @@ def loopback():
         with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
         proc.wait(timeout=10)
-        print("Local server stopped")
+        for _ in range(20):
+            value = subprocess.check_output(["nvidia-smi", "--query-gpu=memory.free",
+                                             "--format=csv,noheader,nounits"], timeout=5, text=True)
+            if int(value.strip()) >= int(free) - 1024:
+                break
+            time.sleep(1)
+        else:
+            raise RuntimeError("GPU memory was not released. Resume in a fresh L4 session.")
+        print(engine, "stopped. GPU memory released.")
+        debit()
 
 def capture(base, name, config):
-    # Stage on local disk. The CLI uses hard links unsupported by some Drive mounts.
     path = Path(tempfile.mkdtemp(dir=workspace)) / "trace.jsonl"
-    argv = ["--base-url", base, "--out", str(path)]
-    for k, v in config.items():
-        if v is not None and v is not False:
-            argv.extend(["--" + k.replace("_", "-"), str(v)])
-    output = io.StringIO()
     print("Measuring", name, "| pairs", config["pairs"], flush=True)
-    # Report each unit below instead of flooding Colab with one line per group.
     if smoke:
-        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
-            serve.main(argv)
-        summary = json.loads(output.getvalue())
+        summary = benchmark.run(base, config, path)
     else:
+        argv = [base, json.dumps(config), str(path)]
         # Bound the entire batch as well as individual 120-second HTTP requests.
         # Terminating the client leaves no committed half-trace.
         try:
-            result = subprocess.run([sys.executable, "-m", package.name + ".serve", *argv],
+            result = subprocess.run([sys.executable, "-m", package.name + ".benchmark", *argv],
                                     cwd=workspace, env=env, capture_output=True, text=True,
                                     timeout=timeout_for(1800 if config["pairs"] == PAIRS else 300))
         except subprocess.TimeoutExpired as exc:
@@ -462,71 +587,86 @@ def capture(base, name, config):
           "| A/B success", summary["A"]["accuracy"], summary["B"]["accuracy"], flush=True)
     return path.read_bytes(), summary
 
-def forecast(record, todo, extra_setup):
-    pace = {name: stats["wall_s"] / PILOT_PAIRS for name, stats in record["samples"].items()}
-    remaining = sum(PAIRS * pace[name[3:]] for name in todo)
-    projected = (used() + extra_setup + remaining + 90) / 60
-    print("First setup + warm-up (s)", round(record["setup_warmup_s"], 1),
-          "| through first pilot (s)", round(record["through_pilot_s"], 1))
-    print("Additional setup allowance (s)", round(extra_setup, 1),
-          "| remaining capture estimate (min)", round(remaining / 60, 1))
-    print("PILOT_READY • estimated GPU minutes including setup", round(projected, 1),
-          "| cumulative limit", BUDGET_MINUTES)
-    print("Includes 90 seconds for shutdown. Extra reconnects and sustained-load effects can change the forecast.")
-    if projected > BUDGET_MINUTES:
-        print("Estimate exceeds the allowance. No sample counts will be reduced.")
-    return projected
+def estimate(engine, name):
+    return PAIRS * pilots[engine]["samples"][name[3:]]["wall_s"] / PILOT_PAIRS
 
-def measure(record):
-    todo = [name for name in cases if checked(name) is None]
-    if not todo:
+def forecast():
+    projected = used() + 90
+    for engine in ENGINES:
+        todo = pending[engine]
+        starts = len({name[:2] for name in todo})
+        remaining = sum(estimate(engine, name) for name in todo)
+        startup = pilots[engine]["startup_s"] * starts
+        projected += remaining + startup
+        print(engine, "| remaining capture min", round(remaining / 60, 1),
+              "| starts", starts, "| estimated startup min", round(startup / 60, 1))
+    if not RUN_FULL:
+        setup = max(p["setup_s"] for p in pilots.values())
+        print("Allow another setup of", round(setup / 60, 1), "min for the full invocation")
+        projected += setup
+    print("PILOT_READY • combined estimated minutes", round(projected / 60, 1),
+          "| cumulative limit", BUDGET_MINUTES, "| 90 s reserved for shutdown")
+    if projected > 60 * BUDGET_MINUTES:
+        raise BudgetPause("Projected work exceeds the combined allowance. No sample counts reduced.")
+
+@contextlib.contextmanager
+def warmed(engine):
+    start = time.monotonic()
+    with loopback(engine) as base:
+        data, stats = capture(base, engine + " warm-up", dict(protocol[cases[0]], pairs=1))
+        print("Warm-up example", json.loads(data.splitlines()[0])["attempts"][0])
+        yield base, time.monotonic() - start
+
+def measure():
+    if not any(pending.values()):
         print("All conditions verified. No measurements to repeat.")
         return True
-    if REPORT_ONLY:
-        raise RuntimeError("Incomplete traces. Resume with REPORT_ONLY disabled.")
-    if record is not None and not RUN_FULL:
-        forecast(record, todo, record["setup_warmup_s"])
-        return False
-    with loopback() as base:
-        warm, stats = capture(base, "warm-up", dict(protocol[cases[0]], pairs=1))
-        print("Warm-up example", json.loads(warm.splitlines()[0])["turns"][0][0])
-        setup = time.monotonic() - started
-        if record is None:
-            samples = {label: capture(base, "pilot " + label, cfg)[1]
-                       for label, cfg in pilot_configs.items()}
-            record = dict(run_id=run_id, samples=samples, setup_warmup_s=setup,
-                          through_pilot_s=time.monotonic() - started)
-            publish(pilot_path, encode(record))
-            # Pilot-only forecasts allow another setup to start the full run.
-            projected = forecast(record, todo, 0 if RUN_FULL else setup)
-        else:
-            projected = forecast(record, todo, 0)
-        if not RUN_FULL:
-            return False
-        if projected > BUDGET_MINUTES:
-            raise BudgetPause("Projected remaining work exceeds the cumulative allowance.")
-        for index, name in enumerate(todo, len(cases) - len(todo) + 1):
-            estimate = PAIRS * record["samples"][name[3:]]["wall_s"] / PILOT_PAIRS
-            if available() < 1.1 * estimate:
-                raise BudgetPause(f"Insufficient remaining time for {name} with a 10% margin.")
-            data, summary = capture(base, name, protocol[name])
-            publish(out / (name + ".jsonl"), data)
-            publish(out / (name + ".summary.json"), encode(summary))
-            publish(out / (name + ".done.json"),
-                    encode(dict(run_id=run_id, trace=digest(data), summary=digest(encode(summary)))))
-            checked(name)
+    setup = time.monotonic() - started
+    for engine in ENGINES:
+        if engine in pilots:
+            continue
+        with warmed(engine) as (base, startup):
+            samples = {k: capture(base, engine + " pilot " + k, cfg)[1] for k, cfg in pilot_configs.items()}
+            pilots[engine] = dict(run_id=run_id, engine=engine, samples=samples,
+                                  startup_s=startup, setup_s=setup)
+            publish(out / engine / "pilot.json", encode(pilots[engine]))
             debit()
-            print("TRACE_READY", index, "/", len(cases), name, flush=True)
-            if smoke and os.getenv("MOCK_INTERRUPT"):
-                raise InterruptedError("Simulated runtime loss after one committed trace")
+            print("PILOT_SAVED", engine, flush=True)
+    forecast()
+    if not RUN_FULL:
+        return False
+    for engine, block in passes:
+        todo = [k for k in pending[engine] if k.startswith(f"b{block}-")]
+        if not todo:
+            continue
+        if available() < pilots[engine]["startup_s"] + 1.1 * estimate(engine, todo[0]):
+            raise BudgetPause(f"Insufficient time for another {engine} start and trace.")
+        folder = out / engine
+        with warmed(engine) as (base, _):
+            for name in todo:
+                if available() < 1.1 * estimate(engine, name):
+                    raise BudgetPause(f"Insufficient remaining time for {name} with a 10% margin.")
+                data, summary = capture(base, engine + " " + name, protocol[name])
+                publish(folder / (name + ".jsonl"), data)
+                publish(folder / (name + ".summary.json"), encode(summary))
+                publish(folder / (name + ".done.json"),
+                        encode(dict(run_id=run_id, engine=engine, name=name,
+                                    trace=digest(data), summary=digest(encode(summary)))))
+                checked(engine, name)
+                pending[engine].remove(name)
+                debit()
+                index = total - sum(map(len, pending.values()))
+                print("TRACE_READY", index, "/", total, engine, name, flush=True)
+                if smoke and index == 10 and os.getenv("MOCK_INTERRUPT"):
+                    raise InterruptedError("Simulated runtime loss during second server pass")
     return True
 
 complete = False
 if ready:
     try:
-        complete = measure(pilot)
+        complete = measure()
         if not complete:
-            print("Pilot saved to", pilot_path, "| Set RUN_FULL to True and run all cells to measure.")
+            print("Pilots saved to", out, "| Set RUN_FULL to True and run all cells to measure.")
     except BudgetPause as exc:
         print("PAUSED", exc, "| committed traces retained in", out)
     finally:
@@ -536,29 +676,53 @@ if ready:
 '''
 
 REPORT = r'''
-results = {}
-members = {"plan.json": (out / "plan.json").read_bytes(),
-           "pilot.json": pilot_path.read_bytes(),
-           "budget.json": budget_path.read_bytes(),
-           "environment.json": (out / "environment.json").read_bytes()}
-capture_s = 0
-for name in cases:
-    jobs = checked(name)
-    if jobs is None:
-        raise RuntimeError("Missing committed trace for " + name)
-    for suffix in (".jsonl", ".summary.json", ".done.json"):
-        members[name + suffix] = (out / (name + suffix)).read_bytes()
-    workers = protocol[name]["concurrency"]
-    results[name] = [schedule.audit(jobs, mode, workers, **plan["replay"]) for mode in schedule.MODES]
-    stats = json.loads(members[name + ".summary.json"])
-    capture_s += stats["wall_s"]
-    print(name, "| tokens/s", round(stats["tokens_per_s"], 1), "| p95 ms A / B",
-          round(stats["A"]["p95_ms"], 1), "/", round(stats["B"]["p95_ms"], 1))
-    for row in results[name]:
-        print("  ", row["mode"], "| admitted", row["admitted"], "| discarded", row["dropped"],
-              "| virtual ms", round(row["virtual_ms"], 1))
-print("Recorded capture seconds across both blocks", round(capture_s, 2))
-members["replay.json"] = encode(dict(run_id=run_id, results=results, capture_s=capture_s, semantics=
+members = {name: (out / name).read_bytes() for name in ("plan.json", "hardware.json", "budget.json")}
+results, totals, paired = {}, {}, {name: {} for name in cases}
+for engine in ENGINES:
+    folder = out / engine
+    for key in ("pilot.json", "environment.json"):
+        members[engine + "/" + key] = (folder / key).read_bytes()
+    results[engine] = {}
+    rows = []
+    elapsed = 0
+    for name in cases:
+        jobs = checked(engine, name)
+        if jobs is None:
+            raise RuntimeError("Missing committed trace for " + engine + "/" + name)
+        key = engine + "/" + name
+        for suffix in (".jsonl", ".summary.json", ".done.json"):
+            members[key + suffix] = (folder / (name + suffix)).read_bytes()
+        workers = protocol[name]["concurrency"]
+        audits = [schedule.audit(jobs, mode, workers, **plan["replay"]) for mode in schedule.MODES]
+        results[engine][name] = audits
+        cutoff = next(row for row in audits if row["mode"] == "cutoff")
+        stats = json.loads(members[key + ".summary.json"])
+        elapsed += stats["wall_s"]
+        rows.extend(json.loads(line) for line in members[key + ".jsonl"].splitlines())
+        paired[name][engine] = dict(stats, cutoff_admitted=cutoff["admitted"])
+    totals[engine] = serve.summarize(rows, elapsed, FLEET_USD_HOUR)
+    totals[engine]["rollouts"] = len(rows) * GROUP_SIZE
+    print(engine, "| aggregate capture rates and accuracy", totals[engine])
+
+def compare(pair):
+    v, s = pair["vllm"], pair["sglang"]
+    return dict(tokens_s_ratio=s["tokens_per_s"] / v["tokens_per_s"],
+                groups_s_ratio=s["groups_per_s"] / v["groups_per_s"],
+                accuracy_delta_pp=50 * sum(s[l]["accuracy"] - v[l]["accuracy"] for l in "AB"),
+                p95_delta_ms={l: s[l]["p95_ms"] - v[l]["p95_ms"] for l in "AB"})
+
+print("Ratios SGLang / vLLM. Differences SGLang minus vLLM.")
+for name, pair in paired.items():
+    diff = pair["comparison"] = compare(pair)
+    print(name, "| groups/s ratio", round(diff["groups_s_ratio"], 3),
+          "| generated tokens/s ratio", round(diff["tokens_s_ratio"], 3),
+          "| accuracy Δ pp", round(diff["accuracy_delta_pp"], 2),
+          "| cutoff admitted vLLM", pair["vllm"]["cutoff_admitted"], "SGLang", pair["sglang"]["cutoff_admitted"])
+print("Pooled comparison", compare(totals))
+members["comparison.json"] = encode(dict(run_id=run_id, mode=plan["mode"], totals=totals,
+    comparison=compare(totals), paired=paired, ratios="sglang / vllm", differences="sglang - vllm",
+    scope="Capture windows only. Excludes pilots, setup, warm-up, Drive writes and shutdown."))
+members["replay.json"] = encode(dict(run_id=run_id, mode=plan["mode"], results=results, semantics=
     "Fixed-duration admission simulation. One hypothetical update per admitted group. No training."))
 members.update({"laglens/" + name: text.encode() for name, text in files.items()})
 archive = out / "evidence.zip"
@@ -573,6 +737,7 @@ with zipfile.ZipFile(archive) as bundle:
             or any(bundle.read(k) != value for k, value in members.items())):
         raise ValueError("Archive differs from recorded evidence. Restore the original or move the damaged ZIP aside.")
 publish(out / "replay.json", members["replay.json"])
+publish(out / "comparison.json", members["comparison.json"])
 print("EVIDENCE_READY", archive, archive.stat().st_size, "bytes")
 print("Elapsed seconds for this invocation", round(time.monotonic() - started, 1))
 '''
@@ -580,6 +745,7 @@ print("Elapsed seconds for this invocation", round(time.monotonic() - started, 1
 
 def build():
     files = {name: (ROOT / "laglens" / name).read_text() for name in FILES}
+    files["benchmark.py"] = PROBE.strip() + "\n"
     data = json.dumps(files, separators=(",", ":")).encode()
     hashes = {name: sha256(text.encode()).hexdigest() for name, text in files.items()}
     payload = textwrap.wrap(base64.b64encode(zlib.compress(data, 9)).decode(), width=112)
@@ -598,61 +764,73 @@ def build():
         cells.append(row)
 
     cell("welcome", """
-# 05 · How does queue pressure change which requests survive?
+# 05 · Can a serving engine change which examples reach the learner?
 
-A parcel lookup takes two turns. First ask for the correct parcel, then report the locker number.
-Both lanes get the same requests. Does a delay outside the model change which groups a learner would admit?
+A parcel lookup takes two turns. Ask for the right parcel, then report its locker number.
+A and B get the same parcels. A delay outside the model can make an otherwise useful group arrive
+too late. Does the size of that effect change when **vLLM** and **SGLang** serve the same frozen checkpoint?
 
-**Run all** on a fresh T4 or L4 GPU and authorize Drive. This notebook runs independently of the training notebooks.
-It measures a frozen checkpoint on a server bound only to this notebook's loopback interface.
-It then replays measured durations under four **simulated** learner schedules. No policy weights change.
+**Run all** on a clean **L4** GPU and authorize Drive. This notebook runs independently.
+It starts one local server at a time on loopback, measures real requests and replays their timings
+under four **simulated** learner schedules. The model weights stay fixed.
 
-The default runs a pilot on **Qwen3-4B-Instruct-2507**. Check the **PILOT_READY** estimate and response quality.
-Set **RUN_FULL** to true and run all cells again if the plan fits the **three-hour limit**.
-The notebook charges setup, pilot and measurements to the same run. A time ledger on Drive survives restarts.
-A timed-out client or insufficient time for a complete trace yields **PAUSED**. It never shortens a trace.
-The notebook cannot stop Colab billing or account for idle time between invocations. Disconnect when finished.
+1. Keep **RUN_FULL** off for both pilots. Check their replies, accuracy and the combined **PILOT_READY** forecast.
+2. Set **RUN_FULL** to true and run all cells again to measure if the forecast fits.
+3. Wait for **EVIDENCE_READY** and save the single **evidence.zip** from MyDrive/LagLens/v4/05_Serving/qwen3-4b-01.
+   **REPORT_ONLY** can rebuild the comparison on CPU after all 36 traces exist.
 
-Keep one writer per run name. To resume, run all again with the same settings and hardware.
-A lost session can repeat setup, warm-up and an uncommitted condition. Time is reserved for each operation
-and reconciled when it finishes. A lost VM can leave the full reservation charged. A different experiment
-needs a new name. The default output folder is MyDrive/LagLens/v3/05_Serving/qwen3-4b-01.
-Set **REPORT_ONLY** on CPU to rebuild a report after all 18 traces have been saved.
+One **180-minute** active-time budget covers setup, both pilots, server starts and all captures.
+**PAUSED** means the next operation cannot fit or a stage timed out. The notebook cannot stop Colab billing
+or account for idle time between invocations. Disconnect when finished.
+
+Use one writer per run name. Resume with the same settings, L4 and driver. A fresh VM can repeat installation,
+warm-up, an unfinished pilot and an uncommitted trace. The ledger reserves time before each expensive stage
+and reconciles to elapsed time on return. An abrupt VM loss may leave that reservation charged.
+Use a new name for a different study.
 """)
     cell("settings", CONFIG, True)
     cell("verify-info", """
 ## 1 · Verify the client and prior work
-The embedded client uses two plain-text completions per attempt. A group of four attempts shares a first
-request, then four follow-up prompts share one batched request. The model sees a few examples of the text
-format. This probes latency with a fixed completion protocol, outside the model's chat template.
-A and B share each parcel ID and sampling seeds.
-We randomize which lane is submitted first. At each concurrency (2, 6 and 12 groups), measure zero delay,
-250 ms on A and 250 ms on B. Repeat the nine conditions in reverse order to balance early and late positions.
-Seeds 11 and 29 vary the dispatch order between blocks. Parcel prompts and model sampling seeds stay fixed.
+Each group has four distinct parcels. Each attempt makes two independent plain-text completions
+with one choice per request, greedy decoding and a 12-token output limit per turn. A few examples show
+the format. A wrong lookup still pays the delay and receives a second turn with a missing result.
+The verifier checks both answers exactly. The timer ends when the last attempt in the group finishes.
+
+Both stacks receive the same parcel IDs, prompts, tool logic and request seeds. Greedy decoding avoids
+differences in how servers implement seeded random sampling. Different numerics can still change outputs.
+This tests short tool interactions outside the chat template. It does not estimate stochastic policy quality.
+
+At 2, 6 and 12 groups in flight, compare equal delays with a **250 ms** delay on A or B.
+Seeds **11** and **29** randomize which lane enters first within each pair. Block two reverses the
+nine conditions and the engine order. The full order is vLLM, SGLang, SGLang, vLLM, with one restart
+per block per engine. Completed traces are validated before being skipped.
 """)
     cell("package", source, True)
     cell("plan", CHECKS, True)
     cell("setup-info", """
-## 2 · Start a separate Python environment
-The [vLLM 0.32.0 GPU guide](https://docs.vllm.ai/en/v0.32.0/getting_started/installation/gpu/)
-lists T4 and L4. The server uses CUDA 12.9 wheels, [Triton attention](https://docs.vllm.ai/en/v0.32.0/design/attention_backends/)
-and eager execution. Use the default **half** on T4. L4 can also run **bfloat16** in a separate experiment.
-Both occupy two bytes per weight. Changing precision can change sampled replies, so keep the same precision
-across the two blocks. The [checkpoint](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507/tree/cdbee75f17c01a7cc42f958dc650907174af0554)
-stores 4,022,468,096 BF16 parameters. The notebook verifies three weight shards and the tokenizer.
+## 2 · Prepare two isolated environments
+Separate Python 3.12 environments keep the Colab kernel unchanged. The
+[vLLM 0.32.0 GPU guide](https://docs.vllm.ai/en/v0.32.0/getting_started/installation/gpu/),
+[vLLM release requirements](https://github.com/vllm-project/vllm/blob/v0.32.0/requirements/cuda.txt)
+and [SGLang 0.5.9 requirements](https://github.com/sgl-project/sglang/blob/v0.5.9/python/pyproject.toml)
+cover the CUDA 12.9 builds. The [SGLang kernel build](https://github.com/sgl-project/sglang/blob/v0.5.9/sgl-kernel/CMakeLists.txt#L189-L190)
+includes the L4 architecture. Both use eager execution, Triton attention, FP16 weights and disabled
+prefix reuse. The [vLLM flags](https://docs.vllm.ai/en/v0.32.0/cli/serve/) and
+[SGLang flags](https://github.com/sgl-project/sglang/blob/v0.5.9/python/sglang/srt/server_args.py)
+control different schedulers. The comparison applies to these installations, including their distinct
+PyTorch and tokenizer libraries.
 
-The [model configuration](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507/blob/cdbee75f17c01a7cc42f958dc650907174af0554/config.json)
-gives 36 layers, eight key/value heads and 128 values per head. Keys and values together occupy
-2 × 36 × 8 × 128 × 2 bytes, or **144 KiB per cached token**. The [server limits](https://docs.vllm.ai/en/v0.32.0/cli/serve/)
-allow 16 scheduled sequences, 512 tokens per context and 1,024 tokens per iteration. At 512 tokens each,
-16 sequences need 1.125 GiB of KV storage. We reserve 1.5 GiB. Up to 48 candidate sequences can queue.
+Both load the same [Qwen3-4B-Instruct-2507 checkpoint](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507/tree/cdbee75f17c01a7cc42f958dc650907174af0554).
+The notebook verifies all three weight shards and tokenizer files. The
+[model configuration](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507/blob/cdbee75f17c01a7cc42f958dc650907174af0554/config.json)
+gives 36 layers, 8 key/value heads and 128 elements per head. Storing keys and values costs
+2 × 36 × 8 × 128 × 2 bytes, or **144 KiB per cached token**. Each server targets a KV cache of
+10,240 tokens (1.41 GiB), enough for 16 scheduled sequences of 512 tokens. Up to 48 requests can queue.
 
-Allow 12.5 GiB free GPU memory for 7.49 GiB of weights, the KV pool and estimated overhead.
-Screen for 5 GiB available host RAM and 28 GiB free temporary disk on a fresh VM. The environment and
-weights stay local. Only small traces and reports go to Drive. Check your Drive quota separately.
-
-If setup fails, check GPU selection, driver support for CUDA 12.9 and available disk. Use a fresh session
-after a failed wheel installation or a model checksum error. A CPU report only needs the saved files.
+Allow 15 GiB free GPU memory for 7.49 GiB of weights, KV cache and overhead. Screen for 6 GiB available
+host RAM and roughly 44 GiB free temporary disk on a fresh VM. Environments and weights stay local.
+Check Drive quota separately. If a wheel install or checksum fails, reconnect to a fresh L4 session
+with a driver compatible with CUDA 12.9. Read the server log excerpt if the health check fails.
 """)
     before, after = GPU.split('if need_server and available() < 10:', 1)
     setup = "if need_server and available() < 10:" + after
@@ -660,30 +838,31 @@ after a failed wheel installation or a model checksum error. A CPU report only n
          + "\n    ready = True\nexcept BudgetPause as exc:\n    print('PAUSED', exc)\nfinally:\n    debit()", True)
     cell("capture-info", """
 ## 3 · Measure throughput at three loads
-After a one-pair warm-up, the first run measures 12 pairs for each of nine settings.
-**PILOT_READY** estimates full capture time from seconds per pair at each setting.
-Pilot-only forecasts count another setup and warm-up at the first observed cost. Downloads and startup
-can be faster on a warm VM. The pilot and warm-up are excluded from the comparison.
+After a one-pair warm-up each pilot measures 12 pairs at each of nine settings. The forecast uses
+each engine's seconds per pair, observed startup cost, remaining cases, setup and 90 seconds for shutdown.
+Reconnects, sustained throughput and Drive latency can change the actual time. Each later trace needs
+a 10% timing margin. No sample count is shortened to meet the budget.
 
-With **RUN_FULL** enabled, expect 18 **TRACE_READY** markers across a complete study.
-Each unit has 256 pairs, two lanes and four attempts per group. Together they cover 36,864 rollouts.
-Two turns with a 12-token output cap per turn give a ceiling of 884,736 generated tokens. Pilot rollouts
-are separate. Each trace records actual prompt and completion counts. The server stops after each invocation.
-A forecast above the limit pauses the comparison. Each later trace needs a 10% timing margin and a
-90-second shutdown reserve. A failed or interrupted run can resume only while time remains.
-Look for successful calls and comparable output lengths before interpreting the latency gap.
-If the model misses every lookup, this is only a systems timing exercise.
+The full run has **36 TRACE_READY** markers, 18 per engine. Each trace covers 64 pairs, two lanes and
+four attempts per lane. That gives **9,216 rollouts per engine**, 18,432 combined and at most 442,368
+generated tokens in the measured workload. Warm-ups and pilots are separate. Compare output lengths
+and success rates before interpreting latency. If every lookup fails, use the data only for systems timing.
 """)
     cell("capture", RUN, True)
     cell("report-info", """
 ## 4 · Compare admission and save the evidence
-Compare A and B admissions under a lag cutoff, unrestricted completion order, bounded dispatch order
-and synchronous service. Replay uses the measured concurrency for each trace. Each virtual update takes
-100 ms by default. Durations are held fixed even if
-a different schedule would affect server batching. These simulated times cannot establish a hardware speedup.
+**comparison.json** pairs both engines by block and condition. It summarizes generated tokens and
+completed groups per wall second, lane p95 latency (95th percentile), verified accuracy and the simulated
+cutoff admissions. Throughput pools counts over capture time only. Optional costs use the supplied
+hourly price for those windows. Ratios divide SGLang by vLLM. Differences subtract vLLM from SGLang.
 
-The archive contains measured traces, raw responses, settings, environment details, the client, the simulator
-and the replay report. Check that **evidence.zip** is visible on Drive before ending the session.
+**replay.json** compares a lag cutoff, unrestricted completion order, bounded dispatch order and
+synchronous service. Each virtual update takes 100 ms. The cutoff rejects groups over three updates old.
+The simulator keeps durations fixed even though another schedule might affect batching. These simulated
+times cannot establish learner speedup.
+
+The archive includes both engine folders, raw replies, settings, versions, source, ledger and both reports.
+Check that **evidence.zip** is visible on Drive before ending the session.
 """)
     cell("evidence", "import zipfile\nif complete:\n" + textwrap.indent(REPORT.strip(), "    "), True)
     return dict(nbformat=4, nbformat_minor=5, cells=cells, metadata={
@@ -722,7 +901,7 @@ sys.addaudithook(no_network)
 
     run_dir = folder / "mock-drive" / "qwen3-4b-01"
     run("PILOT_READY")
-    if any(run_dir.glob("*.done.json")) or (run_dir / "evidence.zip").exists():
+    if any(run_dir.glob("*/*.done.json")) or (run_dir / "evidence.zip").exists():
         raise RuntimeError("Pilot must stop before any measured cases")
     if "SERVER_READY" in run("PILOT_READY"):
         raise RuntimeError("Saved pilot should be reusable")
@@ -730,22 +909,35 @@ sys.addaudithook(no_network)
     saved = ledger.read_bytes()
     ledger.write_text(json.dumps(dict(json.loads(saved), used_s=10800)))
     paused = run("PAUSED", MOCK_FULL="1")
-    if "SERVER_READY" in paused or any(run_dir.glob("*.done.json")):
+    if "SERVER_READY" in paused or any(run_dir.glob("*/*.done.json")):
         raise RuntimeError("Exhausted time ledger must prevent further measurements")
     ledger.write_bytes(saved)
     run("Simulated runtime loss", failure=True, MOCK_FULL="1", MOCK_INTERRUPT="1")
     run("Incomplete run", failure=True, MOCK_REPORT="1")
     output = run("EVIDENCE_READY", MOCK_FULL="1")
-    if output.count("TRACE_READY") != 17:
-        raise RuntimeError("Expected exactly seventeen remaining conditions")
+    if output.count("TRACE_READY") != 26:
+        raise RuntimeError("Expected exactly twenty-six remaining conditions")
     plan = json.loads((run_dir / "plan.json").read_bytes())
     order = [key[3:] for key in plan["order"]]
     results = json.loads((run_dir / "replay.json").read_bytes())["results"]
-    if (len(set(order)) != 9 or order[:9] != order[9:][::-1] or len(results) != 18
-            or any(len(replays) != 4 for replays in results.values())):
+    report = json.loads((run_dir / "comparison.json").read_bytes())
+    if (len(set(order)) != 9 or order[:9] != order[9:][::-1]
+            or plan["passes"] != [["vllm", 1], ["sglang", 1], ["sglang", 2], ["vllm", 2]]
+            or set(results) != {"vllm", "sglang"} or len(report["paired"]) != 18
+            or any(len(units) != 18 or any(len(r) != 4 for r in units.values()) for units in results.values())
+            or any(stats["rollouts"] != 432 or stats["tokens"] != 2592 or stats["A"]["accuracy"] != 1
+                   for stats in report["totals"].values())
+            or report["mode"] != "offline-mock" or report["comparison"]["accuracy_delta_pp"] != 0):
         raise RuntimeError("Missing or unbalanced comparison")
-    run("All conditions verified", MOCK_REPORT="1")
-    trace = run_dir / "b1-c02-slow-A.jsonl"
+    if "SERVER_READY" in run("All conditions verified", MOCK_REPORT="1"):
+        raise RuntimeError("Reporting should never start a server")
+    first = run_dir / "vllm" / "b1-c02-slow-A.done.json"
+    other = run_dir / "sglang" / first.name
+    saved = other.read_bytes()
+    other.write_bytes(first.read_bytes())
+    run("Damaged or incompatible", failure=True)
+    other.write_bytes(saved)
+    trace = run_dir / "sglang" / "b1-c02-slow-A.jsonl"
     original = trace.read_bytes()
     trace.write_bytes(original[:-20])
     run("Damaged or incompatible", failure=True)
