@@ -228,7 +228,7 @@ def advise(args, pilot):
     return pilot
 
 
-def execute(args, key, dtype, folder, params, deadline, pilot=False):
+def execute(args, key, dtype, folder, params, deadline, pilot=False, *, prepared_model=None):
     """No dropout or stochastic kernels are requested. Sampling is keyed by job ID."""
     started = perf_counter()
     config = params.copy()
@@ -242,8 +242,13 @@ def execute(args, key, dtype, folder, params, deadline, pilot=False):
         torch.cuda.reset_peak_memory_stats()
     torch.manual_seed(cfg.seed)
     precision = torch.bfloat16 if dtype == "bf16" else torch.float32
-    base = (TinyPolicy() if args.model == "tiny" else LanguagePolicy(args.model, dtype=precision))
-    model = adapt(base.to(args.device, dtype=precision), args.rank).eval()
+    if prepared_model is None:
+        base = TinyPolicy() if args.model == "tiny" else LanguagePolicy(args.model, dtype=precision)
+        model = adapt(base.to(args.device, dtype=precision), args.rank).eval()
+    else:
+        # A large frozen model can be shared across serial arms. The caller
+        # initializes fresh adapters per seed before any checkpoint restore.
+        model = prepared_model().eval()
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=cfg.lr, weight_decay=0.01)
     if old:
@@ -332,7 +337,7 @@ def execute(args, key, dtype, folder, params, deadline, pilot=False):
     environment = dict(python=platform.python_version(), torch=str(torch.__version__),
                        device=torch.cuda.get_device_name() if args.device == "cuda" else "cpu",
                        cuda=torch.version.cuda, dtype=dtype)
-    if args.model != "tiny":
+    if prepared_model is None and args.model != "tiny":
         import transformers
         environment["transformers"] = transformers.__version__
     result = dict(key=key, step=cfg.steps, **params, initial=scores_from(torch.tensor(initial)),
@@ -346,6 +351,13 @@ def execute(args, key, dtype, folder, params, deadline, pilot=False):
                   peak_allocated_bytes=torch.cuda.max_memory_allocated() if args.device == "cuda" else None,
                   history_sha256=digest(folder / "history.json"),
                   prediction_sha256=digest(folder / "predictions.json"))
+    if prepared_model is not None:
+        result["elapsed_s"] = perf_counter() - started
+        result["tied_fraction"] = mean(r["tied"] for r in accepted)
+        result["generated_actions"] = 2 * (len(history) + len(pending)) * cfg.groups * cfg.size
+        result["parameters"] = sum(
+            math.prod(p.quant_state.shape) if getattr(p, "quant_state", None) is not None
+            else p.numel() for p in model.parameters())
     if pilot:
         overhead = prepared - started + perf_counter() - t
         result.update(seconds_by_operation=times, overhead_s=overhead,
@@ -413,10 +425,10 @@ def compare(args, runs):
                 cutoff_minus_ordered_penalty=contrast(diff))
 
 
-def report(args, key):
+def report(args, key, *, attachments=()):
     if read(args.out / "pilot.json")["key"] != key + "/pilot":
         raise ValueError("Pilot identity mismatch")
-    runs, files = {}, ["plan.json", "pilot.json"]
+    runs, files = {}, ["plan.json", "pilot.json", *attachments]
     for name, params in names(args):
         folder = args.out / name
         row = checked(folder, key + "/" + name, args.steps, params)

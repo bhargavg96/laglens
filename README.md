@@ -9,8 +9,8 @@ between two tools, hold the number of generated actions fixed, and check
 both what the learner saw and what it learned.
 
 [Mathematical formulation](RESEARCH.md) · [Study design](PROTOCOL.md) ·
-[Training notebook](https://colab.research.google.com/github/bhargavg96/laglens/blob/main/notebooks/LagLens.ipynb) ·
-[Serving notebook](https://colab.research.google.com/github/bhargavg96/laglens/blob/main/notebooks/Serving.ipynb)
+[Training notebook](https://colab.research.google.com/github/bhargavg96/laglens/blob/main/notebooks/01_Qwen_4B.ipynb) ·
+[Serving notebook](https://colab.research.google.com/github/bhargavg96/laglens/blob/main/notebooks/05_Serving.ipynb)
 
 ## Technical report · CPU pilot
 
@@ -135,31 +135,53 @@ storage. It does not measure a quantized kernel's speed.
 | --- | --- | --- |
 | Controlled training | Real gradients, seeded rollout timing and queue decisions | Commands above |
 | Concurrent training | Frozen actors in a bounded thread pool, actual overlap and injected tool waits | `python -m laglens.train --live --tick-ms 5 --out runs/live` |
-| Larger models | Single-GPU LoRA with a virtual queue, pinned SmolLM2 Instruct 135M, 360M or 1.7B | [Colab guide](COLAB.md) |
+| Pretrained policies | QLoRA and frozen-model experiments with a virtual queue | [Colab guide](LARGE.md) |
 | Local inference | Loopback HTTP server with a short batching window and KV caching | [CPU serving guide](LOCAL.md) |
-| vLLM inference | Frozen Qwen2.5-0.5B, a two-turn parcel lookup, timing and counterfactual queue replay | [Serving guide](SERVING.md) |
+| vLLM inference | Frozen Qwen3-4B, two-turn parcel lookup and queue replay | [Serving guide](LARGE.md#serving) |
 
-## Four T4/L4 experiments
+## Five Colab notebooks · 4B through 35B
 
-| Open in Colab | Design | GPU-hour target |
-| --- | --- | ---: |
-| [LagLens](https://colab.research.google.com/github/bhargavg96/laglens/blob/main/notebooks/LagLens.ipynb) | SmolLM2-135M, 6 conditions × 5 seeds | 2 |
-| [Scale](https://colab.research.google.com/github/bhargavg96/laglens/blob/main/notebooks/Scale.ipynb) | SmolLM2-360M, same 6 conditions and seeds | 3 |
-| [Ablations](https://colab.research.google.com/github/bhargavg96/laglens/blob/main/notebooks/Ablations.ipynb) | 360M, 14 conditions × 5 new seeds | 5 |
-| [Serving](https://colab.research.google.com/github/bhargavg96/laglens/blob/main/notebooks/Serving.ipynb) | vLLM, 3 loads × 3 delay settings × 2 blocks | 1 |
+**Can a capable model keep a skill that the queue never lets it practice?**
+A stronger starting policy could perform well even when one task disappears
+from its updates. The test measures both exposure and performance before and
+after training. The clock is simulated in 01–04. Notebook 05 measures a real
+server and replays its timings through the queue.
 
-Start each with **Run all** and the default `RUN_FULL=False`. The
-[11-hour plan](COLAB.md) is provisional. Review all four `PILOT_READY`
-estimates including overhead before freezing a common training budget.
-At 450 steps the three studies cover 58,500 updates. Model size 1.7B is
-an optional replacement after its own L4 pilot. Set `RUN_FULL=True`
-and rerun to train or measure. Use one writer per Drive folder.
+| Open in Colab | What changes | Target device | Allocation |
+| --- | --- | --- | ---: |
+| [01 · Qwen3.5 4B](https://colab.research.google.com/github/bhargavg96/laglens/blob/main/notebooks/01_Qwen_4B.ipynb) | QLoRA, 14 conditions × 3 seeds × 48 updates | T4 or L4 | 3 h |
+| [02 · Qwen3.5 9B](https://colab.research.google.com/github/bhargavg96/laglens/blob/main/notebooks/02_Qwen_9B.ipynb) | Same QLoRA study | L4 preferred, T4 pilot | 3 h |
+| [03 · gpt-oss-20b](https://colab.research.google.com/github/bhargavg96/laglens/blob/main/notebooks/03_GPT_OSS_20B.ipynb) | Frozen MXFP4 model, train residual head, 14 × 5 × 240 | L4 preferred, T4 if memory permits | 3 h |
+| [04 · Qwen3.6 35B-A3B](https://colab.research.google.com/github/bhargavg96/laglens/blob/main/notebooks/04_Qwen_35B.ipynb) | Frozen UD-Q3_K_M model, same head study | L4 only | 3 h |
+| [05 · vLLM 4B](https://colab.research.google.com/github/bhargavg96/laglens/blob/main/notebooks/05_Serving.ipynb) | Frozen Qwen3-4B-Instruct-2507, 18 traces, 36,864 two-turn attempts | T4 or L4 | 3 h |
 
-The training checkpoint includes pending rollouts, optimizer and adapter
-state. Each serving trace is committed separately. Every notebook writes
-its own `evidence.zip` under `MyDrive/LagLens`. Offline tests exercise
-all four notebooks. Actual T4/L4 execution, Drive persistence and vLLM
-throughput remain unverified.
+These are **planning ceilings**. Allow one additional hour across all five
+for restarts. [Pilot costs, model pins and analysis](LARGE.md) explain when
+to stop. Full-size model loading, T4/L4 timing and Drive durability still
+require live checks. Run all cells with `RUN_FULL=False` first. Compare
+`PILOT_READY` projections before setting `RUN_FULL=True`. Reuse the same
+run name after a pause. Keep each `MyDrive/LagLens/v3/<notebook>/<run>/evidence.zip`.
+The [earlier SmolLM2 studies](COLAB.md) remain optional inexpensive controls
+outside this budget.
+
+### What receives the gradient?
+
+At 4B and 9B, a frozen 4-bit text backbone carries trainable low-rank
+updates in its full-attention query and value projections. At 20B and 35B
+the two-turn task lets us score every possible history once. Write $z(h)$
+for the two frozen action logits and $x(h)$ for 1,024 normalized vocabulary
+logits at history $h$. Two trainable matrices $U,V$ define the policy
+
+$$
+\pi_{U,V}(\cdot\mid h)=\operatorname{softmax}\left(z(h)+2VUx(h)\right).
+$$
+
+With $V=0$ at initialization, the first policy reproduces the frozen
+model's constrained distribution. Each rollout samples new actions and
+logs their current likelihoods. The head has 8,208 trainable parameters.
+This design tests whether the delay effect persists under two kinds of
+adaptation. Model family, precision and update budget also change, so a
+trend across rows cannot isolate the effect of parameter count.
 
 ## Inside the distributed path
 

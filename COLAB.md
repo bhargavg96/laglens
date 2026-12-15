@@ -1,5 +1,7 @@
 # Plan LagLens on a T4 or L4
 
+> This page covers the original lightweight control. See the [current 4B–35B plan](LARGE.md) for notebooks 01–05. For a run started with the original embedded source, resume from [its pinned notebook](https://github.com/bhargavg96/laglens/tree/ae54c189d40a081e79d800a40d3a7173dfe78cfb/notebooks).
+
 Upload each notebook directly to [Colab](https://colab.research.google.com/).
 Each carries its own Python source and writes to a separate Drive folder.
 Start with pilots. **About 11 GPU-hours** is the combined planning target.

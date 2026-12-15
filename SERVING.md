@@ -1,5 +1,7 @@
 # Measure a slow tool with vLLM
 
+> This page covers the original lightweight control. See the [current 4B–35B plan](LARGE.md) for notebooks 01–05. For a run started with the original embedded source, resume from [its pinned notebook](https://github.com/bhargavg96/laglens/tree/ae54c189d40a081e79d800a40d3a7173dfe78cfb/notebooks).
+
 Can a delay outside the model change which prompts reach an asynchronous
 learner? This optional probe sends the same parcel lookup down two lanes.
 A and B share a first prompt, sampling seeds and verifier. Only B waits
